@@ -1,83 +1,42 @@
 import Foundation
 
-struct GCloudStatus: Equatable {
-    var gcloudPath: String?
-    var activeAccount: String?
-    var activeProject: String?
-    var accessTokenExpiry: Date?
-    var applicationDefaultCredentials: ADCStatus
-    var lastChecked: Date?
-    var detail: String
+enum Credential: Sendable {
+    case cli, adc
+}
 
-    static let empty = GCloudStatus(
-        gcloudPath: nil,
-        activeAccount: nil,
-        activeProject: nil,
-        accessTokenExpiry: nil,
-        applicationDefaultCredentials: .missing,
-        lastChecked: nil,
-        detail: "Checking gcloud..."
-    )
+enum CredentialStatus: Equatable, Sendable {
+    case checking
+    case ready
+    case signedOut
+    case needsLogin
+    case unavailable(Reason)
 
-    var isAuthenticated: Bool {
-        activeAccount?.isEmpty == false
+    enum Reason: Sendable {
+        case missingCLI, network, timeout, permissionDenied, invalidConfiguration, unknown
+        case externalToken, invalidCredentialFile, disabled
+    }
+
+    var needsSignIn: Bool {
+        self == .signedOut || self == .needsLogin
     }
 }
 
-enum ADCStatus: Equatable {
-    case configured(label: String, quotaProject: String?)
-    case missing
-    case unreadable(String)
+struct GCloudStatus: Equatable, Sendable {
+    var cli: CredentialStatus = .checking
+    var adc: CredentialStatus = .checking
+    var account: String?
+    var project: String?
+    var usesCLIFile = false
 
-    var title: String {
-        switch self {
-        case .configured:
-            return "Configured"
-        case .missing:
-            return "Not configured"
-        case .unreadable:
-            return "Unreadable"
-        }
+    subscript(_ credential: Credential) -> CredentialStatus {
+        credential == .cli ? cli : adc
     }
 
-    var detail: String {
-        switch self {
-        case let .configured(label, quotaProject):
-            if let quotaProject, !quotaProject.isEmpty {
-                return "\(label) - \(quotaProject)"
-            }
-            return label
-        case .missing:
-            return "No application default credentials file"
-        case let .unreadable(message):
-            return message
-        }
+    var needsSignIn: Bool {
+        cli.needsSignIn || adc.needsSignIn
     }
 }
 
-enum AuthOperation: Equatable {
-    case none
-    case userLogin
-    case applicationDefaultLogin
-    case userTokenRefresh
-    case applicationDefaultTokenRefresh
-
-    var title: String {
-        switch self {
-        case .none:
-            return ""
-        case .userLogin:
-            return "Running auth login..."
-        case .applicationDefaultLogin:
-            return "Running ADC login..."
-        case .userTokenRefresh:
-            return "Refreshing user token..."
-        case .applicationDefaultTokenRefresh:
-            return "Refreshing ADC token..."
-        }
-    }
-
-    var isLoginFlow: Bool {
-        self == .userLogin || self == .applicationDefaultLogin
-    }
+enum LoginFailure: Error {
+    case missingCLI, timedOut, network, failed
 }

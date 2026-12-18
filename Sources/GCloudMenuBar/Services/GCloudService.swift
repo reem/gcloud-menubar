@@ -1,358 +1,191 @@
 import Foundation
 
-struct CommandResult {
-    var exitCode: Int32
-    var standardOutput: String
-    var standardError: String
-
-    var combinedOutput: String {
-        [standardOutput, standardError]
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n")
-    }
+protocol GCloudServing: Sendable {
+    var usesADCOverride: Bool { get }
+    func fetchStatus() async -> GCloudStatus
+    func login(_ credential: Credential) async throws
 }
 
-enum GCloudServiceError: LocalizedError {
-    case processFailed(String)
+struct GCloudService: GCloudServing {
+    private let environment: [String: String]
+    private let runner = CommandRunner()
 
-    var errorDescription: String? {
-        switch self {
-        case let .processFailed(message):
-            return message
-        }
+    init(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) {
+        var environment = environment
+        // LaunchAgents normally inherit only the system search path.
+        let directories = [
+            environment["PATH"] ?? "", home.appendingPathComponent("google-cloud-sdk/bin").path,
+            "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin",
+        ]
+        environment["PATH"] = directories.joined(separator: ":").split(separator: ":")
+            .filter { $0.hasPrefix("/") }.joined(separator: ":")
+        environment["CLOUDSDK_COMPONENT_MANAGER_DISABLE_UPDATE_CHECK"] = "true"
+        self.environment = environment
     }
-}
 
-final class GCloudService {
-    private let fileManager: FileManager
-    private let authProcessLock = NSLock()
-    private var activeAuthProcess: Process?
+    var usesADCOverride: Bool {
+        environment["GOOGLE_APPLICATION_CREDENTIALS"]?.isEmpty == false
+    }
 
-    init(fileManager: FileManager = .default) {
-        self.fileManager = fileManager
+    private var executable: URL? {
+        environment["PATH"]?.split(separator: ":")
+            .map { URL(fileURLWithPath: String($0)).appendingPathComponent("gcloud") }
+            .first { FileManager.default.isExecutableFile(atPath: $0.path) }
     }
 
     func fetchStatus() async -> GCloudStatus {
-        let executable = resolveGCloudExecutable()
-
-        do {
-            let accountResult = try await runGCloud(arguments: [
-                "auth",
-                "list",
-                "--filter=status:ACTIVE",
-                "--format=value(account)",
-                "--quiet"
-            ])
-
-            guard accountResult.exitCode == 0 else {
-                return GCloudStatus(
-                    gcloudPath: executable.displayPath,
-                    activeAccount: nil,
-                    activeProject: nil,
-                    accessTokenExpiry: nil,
-                    applicationDefaultCredentials: readADCStatus(),
-                    lastChecked: Date(),
-                    detail: readableFailure(from: accountResult, fallback: "Could not read auth status")
-                )
-            }
-
-            let account = firstMeaningfulLine(in: accountResult.standardOutput)
-            let project = await readActiveProject()
-            let expiry = await readAccessTokenExpiry(for: account)
-
-            return GCloudStatus(
-                gcloudPath: executable.displayPath,
-                activeAccount: account,
-                activeProject: project,
-                accessTokenExpiry: expiry,
-                applicationDefaultCredentials: readADCStatus(),
-                lastChecked: Date(),
-                detail: account == nil ? "No active gcloud account" : "gcloud is authenticated"
-            )
-        } catch {
-            return GCloudStatus(
-                gcloudPath: executable.displayPath,
-                activeAccount: nil,
-                activeProject: nil,
-                accessTokenExpiry: nil,
-                applicationDefaultCredentials: readADCStatus(),
-                lastChecked: Date(),
-                detail: error.localizedDescription
-            )
+        guard let executable else {
+            return GCloudStatus(cli: .unavailable(.missingCLI), adc: .unavailable(.missingCLI))
         }
+        async let cli = checkCLI(executable)
+        async let adc = checkADC(executable)
+        var status = await cli
+        status.adc = await adc
+        return status
     }
 
-    func runUserLogin() async throws -> CommandResult {
-        try await runGCloud(arguments: ["auth", "login", "--quiet"], tracksAuthProcess: true)
-    }
-
-    func runApplicationDefaultLogin() async throws -> CommandResult {
-        try await runGCloud(
-            arguments: ["auth", "application-default", "login", "--quiet"],
-            tracksAuthProcess: true
-        )
-    }
-
-    func refreshUserAccessToken() async throws -> CommandResult {
-        try await runGCloud(arguments: ["auth", "print-access-token", "--quiet"])
-    }
-
-    func refreshApplicationDefaultAccessToken() async throws -> CommandResult {
-        try await runGCloud(arguments: ["auth", "application-default", "print-access-token", "--quiet"])
-    }
-
-    func cancelActiveAuthCommand() {
-        authProcessLock.lock()
-        let process = activeAuthProcess
-        authProcessLock.unlock()
-
-        if process?.isRunning == true {
-            process?.terminate()
-        }
-    }
-
-    private func readActiveProject() async -> String? {
+    func login(_ credential: Credential) async throws {
+        guard let executable else { throw LoginFailure.missingCLI }
+        let args = credential == .cli ? ["auth", "login"] : ["auth", "application-default", "login"]
         do {
-            let result = try await runGCloud(arguments: [
-                "config",
-                "get-value",
-                "project",
-                "--quiet"
-            ])
-
+            let result = try await run(executable, args + ["--launch-browser"], timeout: .seconds(300))
             guard result.exitCode == 0 else {
-                return nil
+                if CredentialStatus.failure(result.standardError) == .unavailable(.network) {
+                    throw LoginFailure.network
+                }
+                throw LoginFailure.failed
             }
-
-            let value = firstMeaningfulLine(in: result.standardOutput)
-            return value == "(unset)" ? nil : value
-        } catch {
-            return nil
+        } catch CommandError.timedOut {
+            throw LoginFailure.timedOut
         }
     }
 
-    private func readAccessTokenExpiry(for account: String?) async -> Date? {
-        guard let account, !account.isEmpty else {
-            return nil
-        }
-
-        let databaseURL = gcloudConfigDirectory().appendingPathComponent("access_tokens.db")
-        guard fileManager.fileExists(atPath: databaseURL.path) else {
-            return nil
-        }
-
-        let escapedAccount = account.replacingOccurrences(of: "'", with: "''")
-        let sql = "select token_expiry from access_tokens where account_id = '\(escapedAccount)' limit 1;"
-
+    private func checkCLI(_ executable: URL) async -> GCloudStatus {
+        // print-access-token can reuse a cached token after the session stops refreshing.
+        // Project only configuration fields. The full helper response contains credentials.
+        let fields = [
+            "core.account", "core.project", "auth.access_token_file", "auth.disable_credentials",
+            "auth.credential_file_override", "auth.impersonate_service_account",
+        ].map { "configuration.properties.\($0)" }.joined(separator: ",")
+        let failure: CredentialStatus
         do {
-            let result = try await runExecutable(
-                launchPath: "/usr/bin/sqlite3",
-                arguments: [databaseURL.path, sql],
-                environment: nil
+            let result = try await run(
+                executable, ["config", "config-helper", "--force-auth-refresh", "--format=json(\(fields))"],
+                captureOutput: true
             )
-
-            guard result.exitCode == 0, let expiryText = firstMeaningfulLine(in: result.standardOutput) else {
-                return nil
+            if result.exitCode == 0 {
+                let context = try JSONDecoder().decode(Context.self, from: Data(result.standardOutput.utf8))
+                return cliStatus(properties: context.configuration.properties)
             }
-
-            return parseGCloudTimestamp(expiryText)
+            failure = .failure(result.standardError)
+        } catch CommandError.timedOut {
+            return GCloudStatus(cli: .unavailable(.timeout))
         } catch {
-            return nil
-        }
-    }
-
-    private func runGCloud(
-        arguments: [String],
-        tracksAuthProcess: Bool = false
-    ) async throws -> CommandResult {
-        let executable = resolveGCloudExecutable()
-        var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = shellSearchPath()
-
-        return try await runExecutable(
-            launchPath: executable.launchPath,
-            arguments: executable.argumentsPrefix + arguments,
-            environment: environment,
-            tracksAuthProcess: tracksAuthProcess
-        )
-    }
-
-    private func runExecutable(
-        launchPath: String,
-        arguments: [String],
-        environment: [String: String]?,
-        tracksAuthProcess: Bool = false
-    ) async throws -> CommandResult {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: launchPath)
-        process.arguments = arguments
-        process.environment = environment
-
-        let outputPipe = Pipe()
-        let errorPipe = Pipe()
-        process.standardOutput = outputPipe
-        process.standardError = errorPipe
-        process.standardInput = FileHandle(forReadingAtPath: "/dev/null")
-
-        return try await withCheckedThrowingContinuation { continuation in
-            process.terminationHandler = { terminatedProcess in
-                let outputData = outputPipe.fileHandleForReading.readDataToEndOfFile()
-                let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
-                let output = String(data: outputData, encoding: .utf8) ?? ""
-                let error = String(data: errorData, encoding: .utf8) ?? ""
-
-                continuation.resume(returning: CommandResult(
-                    exitCode: terminatedProcess.terminationStatus,
-                    standardOutput: output,
-                    standardError: error
-                ))
-
-                if tracksAuthProcess {
-                    self.clearActiveAuthProcess(terminatedProcess)
-                }
-            }
-
-            do {
-                if tracksAuthProcess {
-                    self.setActiveAuthProcess(process)
-                }
-                try process.run()
-            } catch {
-                if tracksAuthProcess {
-                    self.clearActiveAuthProcess(process)
-                }
-                continuation.resume(throwing: GCloudServiceError.processFailed(error.localizedDescription))
-            }
-        }
-    }
-
-    private func readADCStatus() -> ADCStatus {
-        let credentialsURL = gcloudConfigDirectory()
-            .appendingPathComponent("application_default_credentials.json")
-
-        guard fileManager.fileExists(atPath: credentialsURL.path) else {
-            return .missing
+            return GCloudStatus(cli: .unavailable(.unknown))
         }
 
-        do {
-            let data = try Data(contentsOf: credentialsURL)
-            guard
-                let object = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else {
-                return .unreadable("Credentials file is not JSON")
-            }
-
-            let label = object["client_email"] as? String
-                ?? object["client_id"] as? String
-                ?? "Application default credentials"
-            let quotaProject = object["quota_project_id"] as? String
-            return .configured(label: label, quotaProject: quotaProject)
-        } catch {
-            return .unreadable(error.localizedDescription)
+        // The helper omits configuration on failure. Keep the selected account identifiable.
+        if environment["CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"]?.isEmpty == false {
+            return GCloudStatus(cli: failure.forCredentialFile, usesCLIFile: true)
         }
+        async let account = get("account", executable)
+        async let project = get("project", executable)
+        return await GCloudStatus(cli: failure, account: account, project: project)
     }
 
-    private func gcloudConfigDirectory() -> URL {
-        if let configPath = ProcessInfo.processInfo.environment["CLOUDSDK_CONFIG"], !configPath.isEmpty {
-            return URL(fileURLWithPath: configPath, isDirectory: true)
-        }
-
-        return homeDirectory()
-            .appendingPathComponent(".config")
-            .appendingPathComponent("gcloud")
-    }
-
-    private func resolveGCloudExecutable() -> GCloudExecutable {
-        for path in candidateGCloudPaths() where fileManager.isExecutableFile(atPath: path) {
-            return GCloudExecutable(launchPath: path, argumentsPrefix: [], displayPath: path)
-        }
-
-        return GCloudExecutable(
-            launchPath: "/usr/bin/env",
-            argumentsPrefix: ["gcloud"],
-            displayPath: nil
-        )
-    }
-
-    private func candidateGCloudPaths() -> [String] {
-        [
-            "/opt/homebrew/bin/gcloud",
-            "/usr/local/bin/gcloud",
-            homeDirectory().appendingPathComponent("google-cloud-sdk/bin/gcloud").path
-        ]
-    }
-
-    private func shellSearchPath() -> String {
-        let home = homeDirectory().path
-        return [
-            "/opt/homebrew/bin",
-            "/usr/local/bin",
-            "/usr/bin",
-            "/bin",
-            "/usr/sbin",
-            "/sbin",
-            "\(home)/google-cloud-sdk/bin"
-        ].joined(separator: ":")
-    }
-
-    private func homeDirectory() -> URL {
-        fileManager.homeDirectoryForCurrentUser
-    }
-
-    private func firstMeaningfulLine(in text: String) -> String? {
-        text
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty }
-    }
-
-    private func readableFailure(from result: CommandResult, fallback: String) -> String {
-        let output = result.combinedOutput
-        return output.isEmpty ? fallback : output
-    }
-
-    private func parseGCloudTimestamp(_ value: String) -> Date? {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalized: String
-
-        if let dotIndex = trimmed.firstIndex(of: ".") {
-            let prefix = trimmed[..<dotIndex]
-            let fractionStart = trimmed.index(after: dotIndex)
-            let fraction = trimmed[fractionStart...].prefix(3).padding(
-                toLength: 3,
-                withPad: "0",
-                startingAt: 0
-            )
-            normalized = "\(prefix).\(fraction)"
+    private func cliStatus(properties: [String: [String: String]]) -> GCloudStatus {
+        let auth = properties["auth"] ?? [:]
+        var status = GCloudStatus(cli: .ready, project: properties["core"]?["project"])
+        if let disabled = auth["disable_credentials"], ["true", "1", "yes", "on"].contains(disabled.lowercased()) {
+            status.cli = .unavailable(.disabled)
+        } else if auth["access_token_file"] != nil || environment["CLOUDSDK_AUTH_ACCESS_TOKEN"]?.isEmpty == false {
+            status.cli = .unavailable(.externalToken)
         } else {
-            normalized = "\(trimmed).000"
+            status.usesCLIFile = auth["credential_file_override"] != nil
+            if let target = auth["impersonate_service_account"]?.split(separator: ",").last {
+                status.account = target.trimmingCharacters(in: .whitespaces)
+            } else if !status.usesCLIFile {
+                status.account = properties["core"]?["account"]
+            }
         }
-
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = TimeZone(secondsFromGMT: 0)
-        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
-        return formatter.date(from: normalized)
+        return status
     }
 
-    private func setActiveAuthProcess(_ process: Process) {
-        authProcessLock.lock()
-        activeAuthProcess = process
-        authProcessLock.unlock()
+    private struct Context: Decodable {
+        let configuration: Configuration
+
+        struct Configuration: Decodable {
+            let properties: [String: [String: String]]
+        }
     }
 
-    private func clearActiveAuthProcess(_ process: Process) {
-        authProcessLock.lock()
-        if activeAuthProcess === process {
-            activeAuthProcess = nil
+    private func get(_ key: String, _ executable: URL) async -> String? {
+        guard let result = try? await run(
+            executable, ["config", "get", key], captureOutput: true, timeout: .seconds(4)
+        ), result.exitCode == 0 else { return nil }
+        let value = result.standardOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty || value == "(unset)" ? nil : value
+    }
+
+    private func checkADC(_ executable: URL) async -> CredentialStatus {
+        do {
+            let result = try await run(executable, ["auth", "application-default", "print-access-token"])
+            guard result.exitCode != 0 else { return .ready }
+            let failure = CredentialStatus.failure(result.standardError)
+            return usesADCOverride ? failure.forCredentialFile : failure
+        } catch CommandError.timedOut {
+            return .unavailable(.timeout)
+        } catch {
+            return .unavailable(.unknown)
         }
-        authProcessLock.unlock()
+    }
+
+    private func run(
+        _ executable: URL, _ arguments: [String], captureOutput: Bool = false, timeout: Duration = .seconds(15)
+    ) async throws -> CommandResult {
+        try await runner.run(
+            executable: executable, arguments: arguments + ["--quiet"], environment: environment,
+            captureOutput: captureOutput, timeout: timeout
+        )
     }
 }
 
-private struct GCloudExecutable {
-    var launchPath: String
-    var argumentsPrefix: [String]
-    var displayPath: String?
+extension CredentialStatus {
+    fileprivate var forCredentialFile: Self {
+        needsSignIn || self == .unavailable(.invalidConfiguration) ? .unavailable(.invalidCredentialFile) : self
+    }
+
+    static func failure(_ diagnostics: String) -> Self {
+        // The generic "Please run gcloud auth login" footer also appears on transport errors.
+        let text = diagnostics.lowercased()
+        func contains(_ markers: String...) -> Bool {
+            markers.contains { text.contains($0) }
+        }
+
+        if contains("timed out", "timeout") { return .unavailable(.timeout) }
+        if contains("connection", "network is unreachable", "name resolution", "failed to resolve",
+                    "nodename nor servname", "ssl error", "certificate verify failed") {
+            return .unavailable(.network)
+        }
+        if contains("permission_denied", "permission denied", "access denied", "access_denied", "forbidden") {
+            return .unavailable(.permissionDenied)
+        }
+        if contains("do not currently have an active account selected", "default credentials were not found",
+                    "does not have any valid credentials", "could not automatically determine credentials") {
+            return .signedOut
+        }
+        if contains("invalid_grant", "invalid_rapt", "rapt_required", "reauthentication failed",
+                    "reauthentication is needed", "reauth is required", "to complete reauthentication",
+                    "token has been expired or revoked") {
+            return .needsLogin
+        }
+        if contains("was not found", "is not a valid json", "invalid json", "unrecognized arguments",
+                    "invalid choice", "failed to load") {
+            return .unavailable(.invalidConfiguration)
+        }
+        return .unavailable(.unknown)
+    }
 }
